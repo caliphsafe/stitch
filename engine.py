@@ -64,11 +64,17 @@ def palette(rgb,fg,requested):
         error = float(np.sqrt(np.mean((sample.astype(np.float32)-approx)**2)))
         if requested or error < 9 or (prev is not None and prev-error < 1.5 and n>=4): break
         prev = error
-    qfull = Image.fromarray(rgb,'RGB').quantize(palette=q,dither=Image.Dither.NONE)
-    labels = np.asarray(qfull).copy()
-    labels[~fg]=255
-    pal = q.getpalette()
-    colors = {int(i): '#%02x%02x%02x'%tuple(pal[int(i)*3:int(i)*3+3]) for i in np.unique(labels[fg])}
+    # Only use actual palette entries, avoiding unused black entries in padded palettes.
+    indices=np.unique(np.asarray(q))
+    pal=np.asarray(q.getpalette(),dtype=np.int32).reshape(-1,3)[indices]
+    labels=np.full(fg.shape,255,dtype=np.uint8)
+    assigned=np.empty(len(pixels),dtype=np.uint8)
+    for offset in range(0,len(pixels),32768):
+        chunk=pixels[offset:offset+32768].astype(np.int32)
+        nearest=np.argmin(((chunk[:,None,:]-pal[None,:,:])**2).sum(axis=2),axis=1)
+        assigned[offset:offset+len(chunk)]=nearest
+    labels[fg]=assigned
+    colors={int(i): '#%02x%02x%02x'%tuple(pal[int(i)]) for i in np.unique(assigned)}
     return labels, colors, error
 
 def geometry(mask, ppm):
@@ -164,7 +170,7 @@ class Builder:
         distance=np.linalg.norm(p-start)/self.ppm
         for t in np.linspace(0,1,max(1,math.ceil(distance/maxmm))+1)[1:]:
             self.cmd(start+(p-start)*t,STITCH)
-    def safe(self,a,b,mask):
+    def safe(self,a,b,mask,allow=.15):
         d=np.linalg.norm(b-a)
         pts=np.linspace(a,b,max(2,math.ceil(d)+1))
         ij=np.rint(pts).astype(int)
@@ -172,7 +178,7 @@ class Builder:
         good=(x>=0)&(y>=0)&(x<mask.shape[1])&(y<mask.shape[0])
         vals=np.zeros(len(x),bool); vals[good]=mask[y[good],x[good]]
         # Permit tiny pull-compensation overhangs only at endpoints.
-        margin=min(int(.32*self.ppm),max(0,(len(vals)-3)//2))
+        margin=min(math.ceil(allow*self.ppm),max(0,(len(vals)-3)//2))
         return bool(vals[margin:len(vals)-margin if margin else len(vals)].all())
     def tie(self,a,b):
         delta=b-a; dist=np.linalg.norm(delta)
@@ -208,7 +214,7 @@ class Builder:
                 self.cmd(a,JUMP); self.cmd(a,STITCH); self.tie(a,b)
             for p in path[1:]:
                 p=np.asarray(p)
-                if not self.safe(self.pos,p,mask):
+                if not self.safe(self.pos,p,mask,allow=.65):
                     self.stop_path(True); self.cmd(p,JUMP); self.cmd(p,STITCH)
                     self.current=None
                 else:
@@ -253,6 +259,7 @@ def digitize(data):
     if fabric=='towel':warnings.append('High-pile fabric may need topping and additional underlay.')
     if fmt=='dst':warnings.append('DST does not reliably store thread colors. Use the included thread order.')
     if fmt in ('jef','pes','pec'):warnings.append('Verify the selected hoop and thread mapping on your machine.')
+    if fmt in ('exp','u01'):warnings.append('Use the separate thread chart and confirm machine color-change and trim behavior.')
     builder=Builder(ppm,w,h,trim_at)
     components=[]; dropped=0; tiny=0; split_count=0
     min_area=max(2,round(.25*ppm*ppm))
@@ -280,7 +287,6 @@ def digitize(data):
         if isinstance(replacement,str) and len(replacement)==7 and replacement.startswith('#'):
             try:int(replacement[1:],16);color=replacement
             except ValueError:pass
-        before=len(builder.commands)
         # Plan largest shapes first, then nearest remaining object.
         items.sort(key=lambda x:-x[2])
         planned=[]
@@ -289,6 +295,7 @@ def digitize(data):
             j=0 if not planned else min(range(len(items)),key=lambda z:np.linalg.norm(items[z][3]-pos))
             it=items.pop(j);planned.append(it);pos=it[3]
         builder.color(color)
+        before=len(builder.commands)
         for k,box,area,center,axis,thickness,elong in planned:
             mask=lab==k
             if thickness<.7:tiny+=1
