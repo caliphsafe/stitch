@@ -1,7 +1,9 @@
 import base64,io,unittest
 from PIL import Image, ImageDraw
 from pyembroidery import EmbPattern, STITCH, JUMP, END
-from engine import digitize, FORMATS
+from engine import digitize, analyze, palette, merge_thread_colors, FORMATS
+import numpy as np
+from pyembroidery import COLOR_CHANGE
 def sample():
     im=Image.new('RGBA',(240,180))
     d=ImageDraw.Draw(im);d.rectangle((10,10,230,170),fill='#124c36')
@@ -31,4 +33,53 @@ class TestEngine(unittest.TestCase):
         a=digitize(dict(image=sample(),width=75,colors=2,mode='custom',density=.3,underlay=False))
         b=digitize(dict(image=sample(),width=75,colors=2,mode='custom',density=.7,underlay=False))
         self.assertGreater(a['stats']['stitches'],b['stats']['stitches'])
+class TestPalette(unittest.TestCase):
+    @staticmethod
+    def encode(im):
+        buf=io.BytesIO();im.save(buf,format='PNG')
+        return base64.b64encode(buf.getvalue()).decode()
+    def test_antialiased_black_white(self):
+        im=Image.new('RGB',(640,480),'white')
+        d=ImageDraw.Draw(im);d.ellipse((40,40,600,440),fill='black')
+        d.polygon(((140,240),(320,70),(500,240),(320,390)),fill='white')
+        im=im.resize((197,149),Image.Resampling.LANCZOS)
+        data=dict(image=self.encode(im),background='keep')
+        result=analyze(data)
+        self.assertEqual({p['color'] for p in result['palette']},{'#000000','#ffffff'})
+        out=digitize(dict(data,width=60))
+        self.assertEqual(out['stats']['colors'],2)
+        self.assertEqual(sum(c[2]==COLOR_CHANGE for c in out['commands']),1)
+    def test_real_gray_is_preserved(self):
+        im=Image.new('RGB',(300,140),'black')
+        d=ImageDraw.Draw(im);d.rectangle((100,0,199,139),fill='#808080');d.rectangle((200,0,299,139),fill='white')
+        result=analyze(dict(image=self.encode(im),background='keep'))
+        self.assertEqual({p['color'] for p in result['palette']},{'#000000','#808080','#ffffff'})
+    def test_thin_black_strokes(self):
+        im=Image.new('RGB',(200,100),'white')
+        d=ImageDraw.Draw(im);d.line((5,50,195,50),fill='black',width=1)
+        result=analyze(dict(image=self.encode(im),background='keep'))
+        self.assertEqual({p['color'] for p in result['palette']},{'#000000','#ffffff'})
+    def test_merge_and_recolor_automatic(self):
+        data=dict(image=sample(),width=60,background='keep',colors=2)
+        source=analyze(data)['palette']
+        self.assertEqual(len(source),2)
+        overrides={p['id']:'#ff0000' for p in source}
+        out=digitize(dict(data,threadColors=overrides))
+        self.assertEqual(out['palette'],source)
+        self.assertEqual(out['threads'],['#ff0000'])
+        self.assertEqual(out['stats']['colors'],1)
+        self.assertEqual(sum(c[2]==COLOR_CHANGE for c in out['commands']),0)
+        p=EmbPattern.read_dst(io.BytesIO(base64.b64decode(out['file'])))
+        self.assertFalse(any(s[2]==COLOR_CHANGE for s in p.stitches))
+    def test_merge_preserves_union_and_transparency(self):
+        labels=np.array([[0,1,255],[2,1,0]],dtype=np.uint8)
+        colors={0:'#000000',1:'#808080',2:'#ffffff'}
+        merged,final=merge_thread_colors(labels,colors,{'1':'#000000'})
+        self.assertEqual(final,{0:'#000000',1:'#ffffff'})
+        np.testing.assert_array_equal(merged,[[0,0,255],[1,0,0]])
+    def test_color_limit_does_not_invent_shades(self):
+        im=Image.new('RGB',(100,100),'black')
+        ImageDraw.Draw(im).rectangle((50,0,99,99),fill='white')
+        result=analyze(dict(image=self.encode(im),background='keep',colors=4))
+        self.assertEqual(len(result['palette']),2)
 if __name__=='__main__':unittest.main()

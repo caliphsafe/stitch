@@ -4,7 +4,7 @@ Automatic embroidery digitizing studio by 43DOU. This is an experimental first r
 
 ## Usage
 
-Upload PNG, JPEG, WebP, BMP or SVG (SVG is rasterized in the browser). Select physical width, fabric, hoop, machine format and background handling. Automatic is the default. Custom mode exposes density, stitch length, angle, pull compensation, stitch type, underlay, trims and thread recoloring. Preview the planned stitches, scrub through the sequence and export the machine file plus a separate thread order chart.
+Upload PNG, JPEG, WebP, BMP or SVG (SVG is rasterized in the browser). Select physical width, fabric, hoop, machine format and background handling. Automatic is the default. The detected thread palette appears immediately after artwork upload. The Colors preview uses the selected thread colors. Click a source swatch or the image to select a color, recolor it with the color picker, or choose Same as another color to merge the masks into one thread layer; this works in either digitizing mode. The thread color limit is a maximum, not a required count. Automatic background removal may treat white as blank fabric; use Keep all opaque colors to stitch the white. Custom mode exposes density, stitch length, angle, pull compensation, stitch type, underlay, trims and thread recoloring. Preview the planned stitches, scrub through the sequence and export the machine file plus a separate thread order chart.
 
 ## Implementation
 

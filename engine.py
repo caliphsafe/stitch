@@ -46,36 +46,144 @@ def get_image(encoded, background, warnings):
                 seeds = np.zeros_like(fg)
                 seeds[0] = same[0]; seeds[-1] = same[-1]
                 seeds[:,0] = same[:,0]; seeds[:,-1] = same[:,-1]
-                fg &= ~ndi.binary_propagation(seeds, mask=same)
+                removed=ndi.binary_propagation(seeds, mask=same)
+                if background!='auto' or (fg & ~removed).any():fg &= ~removed
     if not fg.any(): raise ValueError('No artwork remains. Try keeping the background.')
     yy,xx = np.where(fg)
     sl = np.s_[yy.min():yy.max()+1,xx.min():xx.max()+1]
     return rgb[sl],fg[sl]
 
 def palette(rgb,fg,requested):
-    pixels = rgb[fg]
-    sample = pixels[::max(1,len(pixels)//50000)][:50000]
-    sample_image = Image.fromarray(sample.reshape(1,-1,3).astype('uint8'),'RGB')
-    choices = [requested] if requested else [1,2,3,4,5,6,8,10,12]
-    prev = None
-    for n in choices:
-        q = sample_image.quantize(colors=n,method=Image.Quantize.MEDIANCUT,dither=Image.Dither.NONE)
-        approx = np.array(q.convert('RGB')).reshape(-1,3)
-        error = float(np.sqrt(np.mean((sample.astype(np.float32)-approx)**2)))
-        if requested or error < 9 or (prev is not None and prev-error < 1.5 and n>=4): break
-        prev = error
-    # Only use actual palette entries, avoiding unused black entries in padded palettes.
-    indices=np.unique(np.asarray(q))
-    pal=np.asarray(q.getpalette(),dtype=np.int32).reshape(-1,3)[indices]
+    """Choose observed solid colors, treating antialiasing as coverage, not thread."""
+    # A stable interior is surrounded by similar pixels. Exclude alpha edges too.
+    # A 5px neighborhood removes the usual 1-2px antialiasing fringe.
+    stable=fg.copy()
+    for channel in range(3):
+        plane=rgb[:,:,channel]
+        stable &= (ndi.maximum_filter(plane,size=5).astype(np.int16)-
+                   ndi.minimum_filter(plane,size=5).astype(np.int16))<=14
+    stable &= ndi.binary_erosion(fg,iterations=2,border_value=1)
+    if stable.sum()<max(8,fg.sum()*.05):
+        stable=fg.copy()
+        for channel in range(3):
+            plane=rgb[:,:,channel]
+            stable &= (ndi.maximum_filter(plane,size=3).astype(np.int16)-
+                       ndi.minimum_filter(plane,size=3).astype(np.int16))<=18
+    training=rgb[stable] if stable.sum()>=max(4,fg.sum()*.02) else rgb[fg]
+    # Histogram observed RGB values (5 bits per channel). Each representative is
+    # an actual pixel color, never a synthetic average of black and white.
+    values=training.astype(np.int32)
+    codes=(values[:,0]>>3)*1024+(values[:,1]>>3)*32+(values[:,2]>>3)
+    counts=np.bincount(codes,minlength=32768)
+    bins=np.flatnonzero(counts)
+    # Pick a modal exact RGB value per occupied bin, with deterministic ties.
+    packed=(values[:,0]<<16)|(values[:,1]<<8)|values[:,2]
+    exact,frequency=np.unique(packed,return_counts=True)
+    rr=(exact>>16)&255; gg=(exact>>8)&255; bb=exact&255
+    exact_bins=(rr>>3)*1024+(gg>>3)*32+(bb>>3)
+    order=np.lexsort((exact,-frequency,exact_bins))
+    sorted_bins=exact_bins[order]
+    first=order[np.r_[True,sorted_bins[1:]!=sorted_bins[:-1]]]
+    reps=np.zeros((32768,3),dtype=np.int32)
+    reps[exact_bins[first]]=np.column_stack((rr[first],gg[first],bb[first]))
+    representatives=reps[bins]
+    weights=counts[bins]
+    remaining=np.ones(len(bins),dtype=bool)
+    chosen=[]
+    # Subtle edge shades and near-duplicates should not become sewing stops.
+    # Explicit color count is a maximum, not an instruction to invent shades.
+    limit=requested or 12
+    threshold=32**2
+    min_support=max(2,int(len(training)*.003))
+    for _ in range(limit):
+        if not remaining.any():break
+        available=np.where(remaining,weights,0)
+        i=int(np.argmax(available))
+        if chosen and weights[remaining].sum()<min_support:break
+        # Do not add a weak isolated bin unless its neighboring shades also
+        # represent enough stable artwork.
+        d=((representatives-representatives[i])**2).sum(axis=1)
+        if chosen and weights[remaining & (d<=threshold)].sum()<min_support:
+            remaining[i]=False
+            # Reconsider other candidates without consuming a color slot.
+            while remaining.any():
+                i=int(np.argmax(np.where(remaining,weights,0)))
+                d=((representatives-representatives[i])**2).sum(axis=1)
+                if weights[remaining & (d<=threshold)].sum()>=min_support:break
+                remaining[i]=False
+            if not remaining.any():break
+        chosen.append(representatives[i])
+        remaining &= d>threshold
+    # Black/white artwork can have thin strokes with no 5px interior. Keep
+    # observed endpoint colors if both are present and there is no substantial
+    # stable gray region. Do not apply this override to an explicit 1-color limit.
+    full=rgb[fg].astype(np.int32)
+    neutral=np.ptp(full,axis=1)<=12
+    dark=neutral & (full.max(axis=1)<=25)
+    light=neutral & (full.min(axis=1)>=230)
+    mid=training.astype(np.int32)
+    stable_middle=((mid.min(axis=1)>25)&(mid.max(axis=1)<230)).mean()
+    if (requested!=1 and neutral.mean()>=.995 and
+        dark.sum()>=max(2,len(full)*.002) and light.sum()>=max(2,len(full)*.002) and
+        stable_middle<.003):
+        def observed_mode(pixels):
+            packed=(pixels[:,0]<<16)|(pixels[:,1]<<8)|pixels[:,2]
+            vals,cnt=np.unique(packed,return_counts=True)
+            v=int(vals[np.argmax(cnt)])
+            return [(v>>16)&255,(v>>8)&255,v&255]
+        chosen=[observed_mode(full[dark]),observed_mode(full[light])]
+    pal=np.asarray(chosen,dtype=np.int32)
     labels=np.full(fg.shape,255,dtype=np.uint8)
+    pixels=rgb[fg]
     assigned=np.empty(len(pixels),dtype=np.uint8)
+    total_error=0.
     for offset in range(0,len(pixels),32768):
         chunk=pixels[offset:offset+32768].astype(np.int32)
-        nearest=np.argmin(((chunk[:,None,:]-pal[None,:,:])**2).sum(axis=2),axis=1)
+        distances=((chunk[:,None,:]-pal[None,:,:])**2).sum(axis=2)
+        nearest=np.argmin(distances,axis=1)
         assigned[offset:offset+len(chunk)]=nearest
+        total_error+=float(distances[np.arange(len(chunk)),nearest].sum())
     labels[fg]=assigned
     colors={int(i): '#%02x%02x%02x'%tuple(pal[int(i)]) for i in np.unique(assigned)}
-    return labels, colors, error
+    return labels, colors, math.sqrt(total_error/(3*len(pixels)))
+
+def source_palette(colors):
+    return [{'id':str(i),'color':c} for i,c in colors.items()]
+
+def artwork_palette(data):
+    background=data.get('background','auto')
+    if background not in ('auto','keep','edge','matching'):raise ValueError('Invalid background setting.')
+    count=int(number(data.get('colors',0),0,16,'Colors'))
+    rgb,fg=get_image(data['image'],background,[])
+    labels,colors,error=palette(rgb,fg,count)
+    return rgb,labels,colors,error
+
+def analyze(data):
+    _,labels,colors,error=artwork_palette(data)
+    rgba=np.zeros((*labels.shape,4),dtype=np.uint8)
+    for i,color in colors.items():
+        rgba[labels==i]=[int(color[j:j+2],16) for j in (1,3,5)]+[255]
+    preview=io.BytesIO()
+    Image.fromarray(rgba,'RGBA').save(preview,format='PNG')
+    return {'palette':source_palette(colors),'preview':base64.b64encode(preview.getvalue()).decode()}
+
+def merge_thread_colors(labels,colors,overrides):
+    """Union all source masks assigned to the same final RGB before planning."""
+    if not isinstance(overrides,dict):raise ValueError('Invalid thread color settings.')
+    grouped=np.full(labels.shape,255,dtype=np.uint8)
+    final={}
+    lookup={}
+    for i,color in colors.items():
+        replacement=overrides.get(str(i),color)
+        if not isinstance(replacement,str) or len(replacement)!=7 or not replacement.startswith('#'):
+            raise ValueError('Invalid thread color.')
+        try:int(replacement[1:],16)
+        except ValueError:raise ValueError('Invalid thread color.')
+        replacement=replacement.lower()
+        if replacement not in lookup:
+            idx=len(final);lookup[replacement]=idx;final[idx]=replacement
+        grouped[labels==i]=lookup[replacement]
+    return grouped,final
 
 def geometry(mask, ppm):
     y,x=np.where(mask)
@@ -247,12 +355,13 @@ def digitize(data):
         kind_override=data.get('kind','auto')
         if kind_override not in ('auto','fill','satin','run'):raise ValueError('Invalid stitch type.')
         if data.get('angle') not in (None,''):angle_override=number(data['angle'],0,180,'Angle')
-    rgb,fg=get_image(data['image'],background,warnings)
+    rgb,labels,colors,error=artwork_palette(data)
+    original_palette=source_palette(colors)
+    labels,colors=merge_thread_colors(labels,colors,data.get('threadColors',{}))
     height=width*rgb.shape[0]/rgb.shape[1]
     if height>250 or width+2*comp>hw or height+2*comp>hh:raise ValueError('Artwork plus compensation does not fit the selected hoop. Reduce width or choose a larger hoop.')
     # Physical raster resolution independent of source image dimensions.
     ppm=min(7.,1300/max(width,height)); w=max(2,round(width*ppm)); h=max(2,round(height*ppm))
-    labels,colors,error=palette(rgb,fg,count)
     labels=np.asarray(Image.fromarray(labels).resize((w,h),Image.Resampling.NEAREST)).copy()
     if error>14:warnings.append('Artwork contains many shades. Simplified thread colors may lose detail.')
     if fabric=='cap':warnings.append('Cap preset is experimental. Verify center-out sequence and cap frame fit on the machine.')
@@ -281,12 +390,8 @@ def digitize(data):
     if not components:raise ValueError('All details are too small at this size.')
     if sum(len(c[3]) for c in components)>350:raise ValueError('Too many isolated shapes. Use cleaner artwork or fewer colors.')
     components.sort(key=lambda c:-sum(t[2] for t in c[3]))
-    summary=Counter(); thread_overrides=data.get('threadColors',{}) if custom else {}
+    summary=Counter()
     for idx,color,lab,items in components:
-        replacement=thread_overrides.get(str(idx),color)
-        if isinstance(replacement,str) and len(replacement)==7 and replacement.startswith('#'):
-            try:int(replacement[1:],16);color=replacement
-            except ValueError:pass
         # Plan largest shapes first, then nearest remaining object.
         items.sort(key=lambda x:-x[2])
         planned=[]
@@ -349,7 +454,7 @@ def digitize(data):
     # Compact preview: commands are identical to the pre-encoding needle plan.
     xs=[s[0] for s in stitches]; ys=[s[1] for s in stitches]
     return {'format':fmt,'file':base64.b64encode(file).decode(),'commands':commands,
-        'threads':builder.blocks,'palette':[{'id':str(i),'color':c} for i,c,_,_ in components],
+        'threads':builder.blocks,'palette':original_palette,
         'stats':{'width':round((max(xs)-min(xs))/10,1),'height':round((max(ys)-min(ys))/10,1),
         'stitches':len(stitches),'jumps':jumps,'trims':trims,'colors':len(builder.blocks),
         'minutes':round(len(stitches)/650+trims*.05+max(0,len(builder.blocks)-1)*.2,1),'types':dict(summary)},

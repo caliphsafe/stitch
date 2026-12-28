@@ -1,7 +1,7 @@
 from http.server import BaseHTTPRequestHandler
 import json, logging
 from PIL import UnidentifiedImageError
-from engine import digitize
+from engine import digitize, analyze
 
 class handler(BaseHTTPRequestHandler):
     def reply(self,code,data):
@@ -13,14 +13,14 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
     def do_GET(self):
-        self.reply(200,{'status':'ok','version':'0.1.0'})
+        self.reply(200,{'status':'ok','version':'0.2.0'})
     def do_POST(self):
         try:
             size=int(self.headers.get('Content-Length','0'))
             if size<=0 or size>4_000_000:raise ValueError('Image is too large.')
             data=json.loads(self.rfile.read(size))
             if not isinstance(data,dict):raise ValueError('Invalid request.')
-            self.reply(200,digitize(data))
+            self.reply(200,analyze(data) if data.get('action')=='analyze' else digitize(data))
         except (ValueError,KeyError,TypeError,IndexError,UnidentifiedImageError) as exc:
             self.reply(400,{'error':str(exc)[:250] or 'Invalid artwork or settings.'})
         except Exception:
