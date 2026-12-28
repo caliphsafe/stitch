@@ -115,6 +115,31 @@ class TestPlannerV2(unittest.TestCase):
         self.assertEqual(kind,'satin')
         self.assertFalse(fallback)
         self.assertTrue(any(p[0]=='cover' for p in paths))
+    def test_curved_satin(self):
+        from planner import object_paths
+        y,x=np.indices((160,160))
+        radius=np.hypot(x-80,y-80)
+        theta=np.arctan2(y-80,x-80)
+        mask=(radius>=45)&(radius<=65)&(np.abs(theta)>.65)
+        kind,style,paths,fallback,_=object_paths(mask,8,'satin',.42,.18,2.8,30,True,1.8)
+        self.assertEqual(kind,'satin')
+        self.assertFalse(fallback)
+        cover=next(p[1] for p in paths if p[0]=='cover')
+        delta=np.diff(cover,axis=0)
+        angles=np.arctan2(delta[:,1],delta[:,0])
+        self.assertGreater(np.std(np.cos(2*angles)),.4)
+    def test_badge_benchmark(self):
+        im=Image.new('RGBA',(400,320));d=ImageDraw.Draw(im)
+        d.polygon([(200,8),(382,104),(382,216),(200,312),(18,216),(18,104)],fill='#165b42')
+        d.polygon([(200,52),(332,126),(332,194),(200,268),(68,194),(68,126)],fill='#f5ddae')
+        d.polygon([(102,180),(160,115),(194,151),(224,106),(300,180)],fill='#165b42')
+        d.rounded_rectangle((125,196,275,205),radius=4,fill='#165b42')
+        data=dict(image=TestPalette.encode(im),width=88.9,background='auto',colors=2)
+        source=analyze(data)['palette']
+        out=digitize(dict(data,threadColors={p['id']:'#165b42' for p in source}))
+        print('BADGE BENCHMARK',out['stats'])
+        self.assertEqual(out['stats']['colors'],1)
+        self.assertLess(out['stats']['trims'],35)
     def test_boundary_hole(self):
         from planner import boundary_loops
         mask=np.ones((40,40),bool);mask[10:30,10:30]=False
