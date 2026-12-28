@@ -5,7 +5,7 @@
   "functions": {
     "api/digitize.py": {
       "maxDuration": 60,
-      "includeFiles": "engine.py"
+      "includeFiles": "*.py"
     }
   },
   "headers": [

@@ -82,4 +82,41 @@ class TestPalette(unittest.TestCase):
         ImageDraw.Draw(im).rectangle((50,0,99,99),fill='white')
         result=analyze(dict(image=self.encode(im),background='keep',colors=4))
         self.assertEqual(len(result['palette']),2)
+class TestPlannerV2(unittest.TestCase):
+    def test_rectangle_routing(self):
+        im=Image.new('RGB',(200,120),'black')
+        out=digitize(dict(image=TestPalette.encode(im),width=60,background='keep'))
+        self.assertEqual(out['engine'],'2.0')
+        self.assertEqual(len(out['objects']),1)
+        self.assertLessEqual(out['stats']['trims'],5)
+        self.assertGreater(out['stats']['stitches'],500)
+    def test_object_overrides(self):
+        data=dict(image=sample(),width=60,background='keep',colors=2)
+        a=digitize(data)
+        oid=a['objects'][0]['id']
+        b=digitize(dict(data,mode='custom',objects={oid:{'kind':'fill','density':.65,'angle':90,'underlay':'none'}}))
+        obj=next(o for o in b['objects'] if o['id']==oid)
+        self.assertEqual(obj['kind'],'fill')
+        self.assertEqual(obj['density'],.65)
+        self.assertEqual(obj['angle'],90)
+        self.assertEqual(obj['underlay'],'none')
+    def test_route_respects_hole(self):
+        from planner import Router,clear_line
+        mask=np.ones((80,80),dtype=bool);mask[20:60,30:50]=False
+        r=Router(mask,8,0)
+        a=np.array([25.,40.]);b=np.array([55.,40.])
+        route=r.connect(a,b)
+        self.assertIsNotNone(route)
+        self.assertTrue(all(clear_line(r.allowed,p,q) for p,q in zip([a]+route[:-1],route)))
+    def test_satin_straight(self):
+        from planner import object_paths
+        mask=np.zeros((120,70),bool);mask[10:110,25:45]=True
+        kind,style,paths,fallback,_=object_paths(mask,8,'auto',.42,.18,2.8,30,True,1.8)
+        self.assertEqual(kind,'satin')
+        self.assertFalse(fallback)
+        self.assertTrue(any(p[0]=='cover' for p in paths))
+    def test_boundary_hole(self):
+        from planner import boundary_loops
+        mask=np.ones((40,40),bool);mask[10:30,10:30]=False
+        self.assertEqual(len(boundary_loops(mask)),2)
 if __name__=='__main__':unittest.main()

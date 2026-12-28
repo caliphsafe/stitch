@@ -13,7 +13,7 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
     def do_GET(self):
-        self.reply(200,{'status':'ok','version':'0.2.0'})
+        self.reply(200,{'status':'ok','version':'2.0.0-beta'})
     def do_POST(self):
         try:
             size=int(self.headers.get('Content-Length','0'))
